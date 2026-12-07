@@ -7,12 +7,15 @@
 /checkpoints/
 /tmp/
 /temp/
+/deliverables/
+/VPTTA/
 
 # Artifacts that can also be written under a custom output directory
 previews/
 image_visualizations/
 mask_visualizations/
 manifest.csv
+source_split.csv
 per_image.csv
 source_training.csv
 source_test.csv
@@ -23,7 +26,9 @@ rotation_domains.csv
 rotation_source_test.csv
 verification.json
 verification_reference.json
+provenance.json
 processing_log.csv
+.previous-methods-*/
 *.pt
 *.pth
 *.ckpt
