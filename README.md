@@ -171,6 +171,14 @@ python -m fundus_benchmark.reproduce_vptta_rim --official-data-root VPTTA/VPTTA/
 
 划分使用 `--seed`，有患者编号时按患者分组，其余眼底和息肉数据按图像划分。作者的前列腺 CSV 按原发布分区和病例编号识别病例。本地前列腺清单启用验证时需要提供 `patient_id` 列。`source_split.csv` 保存划分，`source_training.csv` 记录每轮验证 Dice，`provenance.json` 记录实际评估的权重与轮次。默认验证比例为 0，沿用全源域训练与最后一轮评估。用 `--checkpoint` 指定同一次训练的 `last-Res_Unet.pth` 并设置新的输出目录，即可重跑最后一轮的对照。
 
+## 追加新方法到既有 Sigmoid 实验
+
+在对应的复现入口使用 `--append-methods --methods tact grata_continual --sources all`，并将 `--output` 指向原有实验根目录。息肉的配对增强实验使用 `runs/polyp_official_200ep_paired_all`。追加模式逐域复用原来评估的权重，并校验权重哈希和目标流。缺少原权重时，该源域会报错，其余源域仍可继续。
+
+完整的历史 `tact_grata_continual/` 结果通过校验后直接归档。新方法目录与旧方法并列，源域及总目录的 `summary.csv` 保留旧列格式并纳入新方法，Dice 差值基于原 Source Only。原补跑的独立汇总和 provenance 放在第一个新方法目录中的 `append_record/`。
+
+如需从原权重重新评估全部源域，在追加命令中加入 `--rerun-methods`。每个源域都会重新运行两个新方法。新结果通过校验后，前一版方法结果和汇总归档到该源域的 `.previous-methods-*/`，两级总表更新为新结果。
+
 ## 官方实现逐步对齐
 
 在 PowerShell 中把 [TENT 作者的 tent.py](https://github.com/DequanWang/tent/blob/master/tent.py) 下载到临时目录，再运行以下检查。它会对齐两次更新的损失、logits、参数和优化器状态，并生成 `verification_reference.json`。

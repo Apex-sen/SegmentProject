@@ -17,8 +17,10 @@ import json
 import random
 from copy import deepcopy
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
+from shutil import copy2
 from statistics import mean
+from tempfile import mkdtemp
 from time import perf_counter
 from typing import Callable
 
@@ -47,6 +49,7 @@ IMAGENET_MEAN = np.array((0.485, 0.456, 0.406), dtype=np.float32)[None, :, None,
 IMAGENET_STD = np.array((0.229, 0.224, 0.225), dtype=np.float32)[None, :, None, None]
 AUDITED_METHODS = ("tact", "grata_continual")
 METHODS = ("source_only", "empty_prediction_bn_retry", "tent_continual", "cotta", "sar", "vptta", *AUDITED_METHODS)
+PREVIOUS_NEW_METHODS_OUTPUT = "tact_grata_continual"
 
 
 @dataclass(frozen=True)
@@ -605,6 +608,181 @@ def run_source(code, cohorts, args, device, output, *, benchmark=FUNDUS):
     return scores
 
 
+def sample_sequence(path):
+    return [(row["domain"], row["sample_id"]) for row in read_csv(path)]
+
+
+def append_source_results(source_dir, methods, evaluate_source, *, rerun=False):
+    old_summary = source_dir / "summary.csv"
+    old_provenance = source_dir / "provenance.json"
+    previous_rows = read_csv(old_summary)
+    previous = json.loads(old_provenance.read_text(encoding="utf-8"))
+    expected = sample_sequence(source_dir / "source_only" / "per_image.csv")
+    if not previous_rows or not expected:
+        raise ValueError(f"Missing original results in {source_dir}.")
+
+    legacy_stage = source_dir / PREVIOUS_NEW_METHODS_OUTPUT
+    if rerun:
+        print(f"{source_dir.name}: starting a fresh evaluation of {', '.join(methods)}.", flush=True)
+        stage = evaluate_source(source_dir, previous, expected)
+    else:
+        stages = [legacy_stage, *sorted(source_dir.glob(".append-methods-*/results"))]
+        stage = next((path for path in stages if (path / "provenance.json").is_file()
+                      and (path / "summary.csv").is_file()), None)
+        if stage is None:
+            if all(method in previous["methods"] and (source_dir / method / "summary.csv").is_file()
+                   and any(row["method"] == method for row in previous_rows) for method in methods):
+                print(f"{source_dir.name}: methods already merged.", flush=True)
+                return
+            stage = evaluate_source(source_dir, previous, expected)
+        else:
+            print(f"{source_dir.name}: using existing results in {stage}.", flush=True)
+
+    new = json.loads((stage / "provenance.json").read_text(encoding="utf-8"))
+    for key in ("source_code", "source_domain", "data_mode", "target_counts", "seed",
+                "evaluated_checkpoint_sha256"):
+        if key not in previous or new.get(key) != previous[key]:
+            raise ValueError(f"{source_dir.name}: staged results differ from the original in {key}.")
+    normalization = previous.get("image_normalization", DEFAULT_IMAGE_NORMALIZATION)
+    if new.get("image_normalization", DEFAULT_IMAGE_NORMALIZATION) != normalization:
+        raise ValueError(f"{source_dir.name}: staged results use different image normalization.")
+    if set(new["methods"]) != set(methods):
+        raise ValueError(f"{stage}: staged methods do not match --methods.")
+
+    new_rows = read_csv(stage / "summary.csv")
+    baseline = {row["domain"]: row for row in previous_rows if row["method"] == "source_only"}
+    expected_domains = {(domain, int(row["n"])) for domain, row in baseline.items()}
+    archive = source_dir / methods[0] / "append_record"
+    if not rerun and archive.exists():
+        raise FileExistsError(f"An append record already exists at {archive}.")
+    for method in methods:
+        candidates = [row for row in new_rows if row["method"] == method]
+        if len(candidates) != len(expected_domains) or {
+            (row["domain"], int(row["n"])) for row in candidates
+        } != expected_domains:
+            raise ValueError(f"{stage}: incomplete or different summary for {method}.")
+        if method not in new["method_states"]:
+            raise ValueError(f"{stage}: missing verification state for {method}.")
+        staged_dir, destination = stage / method, source_dir / method
+        if not rerun and staged_dir.exists() and destination.exists():
+            raise FileExistsError(f"Both staged and final results exist for {destination}.")
+        candidate_dir = staged_dir if rerun or staged_dir.exists() else destination
+        if not (candidate_dir / "summary.csv").is_file() or sample_sequence(
+            candidate_dir / "per_image.csv"
+        ) != expected:
+            raise ValueError(f"{candidate_dir}: target images or order differ from Source Only.")
+
+    columns = list(previous_rows[0])
+    merged = [row for row in previous_rows if row["method"] not in methods]
+    for row in new_rows:
+        if row["method"] in methods:
+            row["delta_vs_source_only_pp"] = float(row["mean_dice"]) - float(baseline[row["domain"]]["mean_dice"])
+            merged.append({key: row.get(key, "") for key in columns})
+    previous["methods"] = list(dict.fromkeys([*previous["methods"], *methods]))
+    previous.setdefault("method_states", {}).update((method, new["method_states"][method]) for method in methods)
+
+    if rerun:
+        backup = Path(mkdtemp(prefix=".previous-methods-", dir=source_dir))
+        for path in (old_summary, old_provenance):
+            copy2(path, backup / path.name)
+        previous_dirs = [source_dir / method for method in methods if (source_dir / method).exists()]
+        if legacy_stage != stage and (legacy_stage / "provenance.json").is_file():
+            previous_dirs.append(legacy_stage)
+
+    moves = []
+    try:
+        if rerun:
+            for path in previous_dirs:
+                moves.append((path, path.rename(backup / path.name)))
+        for method in methods:
+            path = stage / method
+            if path.exists():
+                moves.append((path, path.rename(source_dir / method)))
+        write_csv(old_summary, merged)
+        write_provenance(old_provenance, previous)
+        stage.rename(archive)
+    except BaseException:
+        if rerun:
+            for original, moved in reversed(moves):
+                moved.rename(original)
+            for path in (old_summary, old_provenance):
+                copy2(backup / path.name, path)
+        raise
+    if stage.parent.name.startswith(".append-methods-"):
+        stage.parent.rmdir()
+    print(f"{source_dir.name}: merged {', '.join(methods)} into {old_summary}.", flush=True)
+
+
+def refresh_combined_summary(output, domains):
+    path = output / "summary.csv"
+    rows = read_csv(path) if path.exists() else []
+    by_key = {(row["source_code"], row["method"], row["domain"]): row for row in rows}
+    columns = list(rows[0]) if rows else None
+    for code, domain in domains.items():
+        summary = output / f"{code}_{domain}" / "summary.csv"
+        if summary.is_file():
+            for row in read_csv(summary):
+                key = (code, row["method"], row["domain"])
+                combined = {**by_key.get(key, {}), "source_code": code, "source_domain": domain, **row}
+                if columns is None:
+                    columns = list(combined)
+                by_key[key] = {column: combined.get(column, "") for column in columns}
+    if by_key:
+        write_csv(path, list(by_key.values()))
+
+
+def append_benchmark_results(args, benchmark, load_data):
+    output = args.output.resolve()
+    if not output.is_dir():
+        raise ValueError(f"Append mode requires an existing experiment directory: {output}.")
+    cohorts = None
+    device = resolve_device(args)
+    lock = output / ".append-methods.lock"
+    with lock.open("x", encoding="utf-8"):
+        pass
+    try:
+        failures = []
+        for code in args.sources:
+            source_dir = output / f"{code}_{benchmark.domains[code]}"
+
+            def evaluate_source(directory, previous, expected):
+                nonlocal cohorts
+                checkpoint_name = PureWindowsPath(previous.get("evaluated_checkpoint", "last-Res_Unet.pth")).name
+                checkpoint = directory / checkpoint_name
+                if not checkpoint.is_file():
+                    raise FileNotFoundError(f"Restore the original source checkpoint: {checkpoint}.")
+                if sha256(checkpoint) != previous["evaluated_checkpoint_sha256"]:
+                    raise ValueError(f"Checkpoint hash differs from the original experiment: {checkpoint}.")
+                data_mode = "authors_preprocessed" if args.official_data_root else benchmark.local_data_mode
+                if data_mode != previous["data_mode"]:
+                    raise ValueError(f"{directory.name}: use the original data mode.")
+                if cohorts is None:
+                    cohorts = load_data(args)
+                stream = [(domain, example.sample_id) for domain, examples in cohorts.items()
+                          if domain != benchmark.domains[code] for example in examples]
+                if stream != expected:
+                    raise ValueError(f"{directory.name}: the requested data differ from the original target stream.")
+                if args.seed != previous["seed"] or args.image_normalization != previous.get(
+                    "image_normalization", DEFAULT_IMAGE_NORMALIZATION
+                ):
+                    raise ValueError(f"{directory.name}: use the original seed and image normalization.")
+                stage = Path(mkdtemp(prefix=".append-methods-", dir=directory)) / "results"
+                run_source(code, cohorts, argparse.Namespace(**{**vars(args), "checkpoint": checkpoint}),
+                           device, stage, benchmark=benchmark)
+                return stage
+
+            try:
+                append_source_results(source_dir, args.methods, evaluate_source, rerun=args.rerun_methods)
+            except (OSError, ValueError) as exc:
+                failures.append(f"{source_dir.name}: {exc}")
+            else:
+                refresh_combined_summary(output, benchmark.domains)
+        if failures:
+            raise SystemExit("\n".join(failures))
+    finally:
+        lock.unlink()
+
+
 def resolve_device(args):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu") if args.device == "auto" else torch.device(args.device)
     if device.type == "cpu":
@@ -618,6 +796,10 @@ def add_experiment_arguments(parser, domains, output):
     weights.add_argument("--backbone-weights", type=Path, help="ImageNet state dictionary for source training.")
     weights.add_argument("--random-init", action="store_true", help="Train the entire model from random initialization.")
     parser.add_argument("--output", type=Path, default=output)
+    parser.add_argument("--append-methods", action="store_true",
+                        help="Add TACT and GraTa to an existing experiment using its original source checkpoints.")
+    parser.add_argument("--rerun-methods", action="store_true",
+                        help="With --append-methods, rerun both methods for every selected source.")
     parser.add_argument("--epochs", type=int, default=REFERENCE_EPOCHS,
                         help="Source training epochs. Short runs still follow the 200-epoch reference schedule.")
     parser.add_argument("--validation-fraction", type=float, default=0.0,
@@ -644,7 +826,7 @@ def run_benchmark(parser, benchmark, load_data):
         parser.error("Use 1–200 epochs, non-negative workers and at least one CPU thread.")
     if not 0 <= args.validation_fraction < 1:
         parser.error("--validation-fraction must be in [0, 1).")
-    if args.validation_fraction and args.checkpoint:
+    if args.validation_fraction and (args.checkpoint or args.append_methods):
         parser.error("--validation-fraction applies to source training only.")
     if args.methods == ["all"]:
         args.methods = list(METHODS)
@@ -662,6 +844,15 @@ def run_benchmark(parser, benchmark, load_data):
         parser.error("--max-target-samples must be positive.")
 
     has_weights = args.checkpoint or args.backbone_weights or args.random_init
+    if args.rerun_methods and not args.append_methods:
+        parser.error("--rerun-methods requires --append-methods.")
+    if args.append_methods:
+        if has_weights or args.targets or args.max_target_samples is not None:
+            parser.error("--append-methods uses the original checkpoint and full target stream for each source.")
+        if set(args.methods) != set(AUDITED_METHODS):
+            parser.error("--append-methods requires --methods tact grata_continual.")
+        append_benchmark_results(args, benchmark, load_data)
+        return
     if not has_weights:
         parser.error("Specify --checkpoint, --backbone-weights, or --random-init.")
 
