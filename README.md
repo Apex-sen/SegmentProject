@@ -179,6 +179,22 @@ python -m fundus_benchmark.reproduce_vptta_rim --official-data-root VPTTA/VPTTA/
 
 如需从原权重重新评估全部源域，在追加命令中加入 `--rerun-methods`。每个源域都会重新运行两个新方法。新结果通过校验后，前一版方法结果和汇总归档到该源域的 `.previous-methods-*/`，两级总表更新为新结果。
 
+## 息肉分割架构对照
+
+`fundus_benchmark.reproduce_vptta_polyp` 的 `--model` 支持 `resunet34`、`pranet` 和 `segformer_b0`。三种模型共同使用单通道前景 logits。原有命令默认使用 ResUNet-34。PraNet 使用 Res2Net-50-v1b 编码器和最终反向注意力输出。SegFormer-B0 使用 Segmentation Models PyTorch 的 MiT-B0 实现。
+
+准备一个本地权重目录，其中包含 `resunet34.pth`、`pranet.pth` 和 `segformer_b0.safetensors`。分别使用 ImageNet 分类训练的 ResNet-34、Res2Net-50-v1b-26w-4s 和 MiT-B0 编码器权重。 [ResNet-34](https://download.pytorch.org/models/resnet34-333f7ec4.pth) · [Res2Net-v1b](https://github.com/Res2Net/Res2Net-PretrainedModels) · [MiT-B0](https://huggingface.co/smp-hub/mit_b0.imagenet/tree/9ce53d104d92d75aabb00aae70677aaab67e7c84)
+
+```powershell
+python -m fundus_benchmark.compare_polyp_models --local-data-root data/PolypData --weights-dir checkpoints/polyp_imagenet --output runs/polyp_backbones --device cuda
+```
+
+该命令先以 Kvasir-SEG 为源，再轮换 BKAI、CVC-ClinicDB 和 ETIS-LaribPolypDB。各架构使用相同的 512 像素输入、配对增强、min-max 归一化和种子 `42`，按 80%／20% 划分源训练和验证，训练 200 轮并选择源域验证 Dice 最高的权重。各源域的三个模型使用同一目标流。Kvasir-SEG 的顺序为 BKAI → CVC-ClinicDB → ETIS-LaribPolypDB。
+
+三个模型均评估 Source Only 和 CoTTA。ResUNet-34 与 PraNet 还使用 VPTTA，在编码器 BN 上对齐，并采用息肉实验的 `0.01` 提示学习率。SegFormer-B0 的 MiT 编码器使用 LayerNorm。汇总文件在每个源域完成后更新，记录分域前景 Dice、域等权均值、空预测与漏分、相对该架构 Source Only 的百分点变化。逐图结果、检查点和配置摘要保存在 `runs/`。
+
+先做试跑时，可加 `--sources D --epochs 1 --max-target-samples 2`，并指定独立输出目录。
+
 ## 官方实现逐步对齐
 
 在 PowerShell 中把 [TENT 作者的 tent.py](https://github.com/DequanWang/tent/blob/master/tent.py) 下载到临时目录，再运行以下检查。它会对齐两次更新的损失、logits、参数和优化器状态，并生成 `verification_reference.json`。
