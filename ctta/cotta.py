@@ -12,7 +12,7 @@ class CoTTA:
 
     def __init__(self, model, learning_rate=0.0000075, teacher_decay=0.999, restore_probability=0.01,
                  confidence_threshold=0.69, scales=(0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0), seed=42,
-                 bn_stats="source"):
+                 bn_stats="source", *, output_mode="softmax"):
         if not (0 <= teacher_decay <= 1 and 0 <= restore_probability <= 1 and 0 <= confidence_threshold <= 1):
             raise ValueError("CoTTA probabilities and EMA decay must be between zero and one.")
         if not scales or not all(math.isfinite(scale) and scale > 0 for scale in scales):
@@ -30,9 +30,13 @@ class CoTTA:
         self.teacher_decay = teacher_decay
         self.restore_probability = restore_probability
         self.confidence_threshold = confidence_threshold
+        self.output_mode = output_mode
         self.scales = scales
         self.restore_rng = torch.Generator().manual_seed(seed)
         self.steps = self.augmented_samples = 0
+
+    def probabilities(self, logits):
+        return logits.sigmoid() if self.output_mode == "sigmoid" else logits.softmax(1)
 
     def augmented_probabilities(self, image, standard):
         output_size = image.shape[-2:]
@@ -46,9 +50,9 @@ class CoTTA:
                 total.add_(standard)
             else:
                 logits = F.interpolate(self.teacher(view), size=output_size, mode="bilinear", align_corners=False)
-                total.add_(logits.softmax(1))
+                total.add_(self.probabilities(logits))
                 flipped_logits = F.interpolate(flipped_logits, size=output_size, mode="bilinear", align_corners=False)
-            total.add_(flipped_logits.softmax(1))
+            total.add_(self.probabilities(flipped_logits))
         return total / (2 * len(self.scales))
 
     @torch.enable_grad()
@@ -56,9 +60,14 @@ class CoTTA:
         if not valid.any():
             raise ValueError("CoTTA requires at least one valid pixel per update.")
         with torch.no_grad():
-            confidence = self.anchor(image).softmax(1).amax(1)
+            anchor = self.probabilities(self.anchor(image))
+            if self.output_mode == "sigmoid":
+                # Use the mean certainty of the independent binary channels at each pixel.
+                confidence = torch.maximum(anchor, 1 - anchor).mean(dim=1)
+            else:
+                confidence = anchor.amax(1)
             low_confidence = confidence <= self.confidence_threshold
-            target = self.teacher(image).softmax(1)
+            target = self.probabilities(self.teacher(image))
             if (low_confidence & valid).any():
                 averaged = self.augmented_probabilities(image, target)
                 target = torch.where(low_confidence.unsqueeze(1), averaged, target)
@@ -67,7 +76,10 @@ class CoTTA:
         self.optimizer.zero_grad(set_to_none=True)
         student_pixels = self.model(image).movedim(1, -1)[valid]
         teacher_pixels = target.movedim(1, -1)[valid]
-        loss = F.cross_entropy(student_pixels, teacher_pixels)
+        if self.output_mode == "sigmoid":
+            loss = F.binary_cross_entropy_with_logits(student_pixels, teacher_pixels)
+        else:
+            loss = F.cross_entropy(student_pixels, teacher_pixels)
         if not torch.isfinite(loss):
             raise FloatingPointError("Non-finite distillation loss in CoTTA.")
         loss.backward()
@@ -82,6 +94,9 @@ class CoTTA:
                                       device="cpu") < self.restore_probability
                     student.copy_(torch.where(mask.to(student.device), anchor, student))
         self.steps += 1
+        if self.output_mode == "sigmoid":
+            # The sigmoid evaluator expects logits, so preserve the teacher's binary decisions.
+            return torch.logit(target, eps=torch.finfo(target.dtype).eps)
         return target
 
     def state_summary(self):

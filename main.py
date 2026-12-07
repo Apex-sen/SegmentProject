@@ -100,6 +100,9 @@ def build_config(args):
     task = config.setdefault("task", "fundus")
     if task not in ("fundus", "polyp"):
         raise ValueError("task must be fundus or polyp.")
+    output_mode = config.setdefault("output_mode", "softmax")
+    if output_mode not in ("softmax", "sigmoid") or (output_mode == "sigmoid" and task != "fundus"):
+        raise ValueError("output_mode must be softmax, or sigmoid for fundus segmentation.")
     experiment = config.setdefault("experiment", {})
     experiment.setdefault("device", "auto")
     experiment.setdefault("methods", ["source_only", "tent_continual"])

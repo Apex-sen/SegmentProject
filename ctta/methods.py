@@ -6,7 +6,7 @@ from torch import nn
 
 from .cotta import CoTTA
 from .method_state import optimizer_digest, tensor_digest, use_current_batch_stats
-from .model import STRUCTURES
+from .model import STRUCTURES, decode_prediction, pixel_entropy
 from .sar import SAR
 from .vptta import VPTTA
 
@@ -32,18 +32,25 @@ class SourceOnly:
 class EmptyPredictionBNRetry(SourceOnly):
     """Run frozen, one-image inference and retry if a foreground structure is empty."""
 
-    def __init__(self, model, task):
+    def __init__(self, model, task, *, output_mode="softmax"):
         super().__init__(model.requires_grad_(False))
         self.retry_model = deepcopy(self.model)
         use_current_batch_stats(self.retry_model)
-        # The optic cup is part of the optic disc, so checking the cup covers both.
-        self.foreground_label, = STRUCTURES[task]["oc" if task == "fundus" else "polyp"]
+        self.output_mode = output_mode
+        if output_mode != "sigmoid":
+            # For fundus class labels, checking the optic cup also covers the disc.
+            self.foreground_label, = STRUCTURES[task]["oc" if task == "fundus" else "polyp"]
         self.retry_images = 0
 
     @torch.inference_mode()
     def __call__(self, image, valid):
         logits = self.model(image)
-        if ((logits.argmax(dim=1) == self.foreground_label) & valid).any().item():
+        decoded = decode_prediction(logits, self.output_mode)
+        if self.output_mode == "sigmoid":
+            has_foreground = (decoded & valid[:, None]).flatten(2).any(dim=2).all()
+        else:
+            has_foreground = ((decoded == self.foreground_label) & valid).any()
+        if has_foreground.item():
             return logits
         self.retry_images += 1
         return self.retry_model(image)
@@ -59,8 +66,8 @@ class EmptyPredictionBNRetry(SourceOnly):
             raise RuntimeError("Expected at most one BN retry per image.")
 
 
-def entropy_loss(logits, valid=None):
-    entropy = -(logits.softmax(dim=1) * logits.log_softmax(dim=1)).sum(dim=1)
+def entropy_loss(logits, valid=None, *, output_mode="softmax"):
+    entropy = pixel_entropy(logits, output_mode)
     if valid is not None:
         entropy = entropy[valid]
     if entropy.numel() == 0:
@@ -69,8 +76,9 @@ def entropy_loss(logits, valid=None):
 
 
 class TentContinual:
-    def __init__(self, model, learning_rate, momentum):
+    def __init__(self, model, learning_rate, momentum, *, output_mode="softmax"):
         self.model = model.eval().requires_grad_(False)
+        self.output_mode = output_mode
         params = []
         self.adapted_parameter_names = set()
         for name, module in self.model.named_modules():
@@ -93,7 +101,7 @@ class TentContinual:
     def __call__(self, image, valid):
         self.optimizer.zero_grad(set_to_none=True)
         logits = self.model(image)
-        loss = entropy_loss(logits, valid)
+        loss = entropy_loss(logits, valid, output_mode=self.output_mode)
         if not torch.isfinite(loss):
             raise FloatingPointError("Non-finite test entropy during TENT adaptation.")
         loss.backward()
@@ -121,6 +129,8 @@ METHOD_REGISTRY = {
 
 def resolve_methods(config, selection=None):
     names = config["experiment"]["methods"] if selection in (None, "both") else [selection]
+    if config.get("output_mode") == "sigmoid" and any(name != "source_only" for name in names):
+        raise ValueError("The fundus sigmoid head currently supports source_only evaluation.")
     methods = {}
     for name in names:
         if name not in METHOD_REGISTRY:

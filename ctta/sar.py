@@ -4,13 +4,14 @@ import torch
 from torch import nn
 
 from .method_state import optimizer_digest
+from .model import pixel_entropy
 
 
 class SAR:
     """Pixel-wise port of mr-eggplant/SAR's sar.py and sam.py."""
 
     def __init__(self, model, learning_rate=0.000015625, momentum=0.9, rho=0.05,
-                 margin_fraction=0.4, reset_entropy=0.2):
+                 margin_fraction=0.4, reset_entropy=0.2, *, output_mode="softmax"):
         if not 0 < margin_fraction <= 1 or not math.isfinite(rho) or rho < 0:
             raise ValueError("SAR requires 0 < margin_fraction <= 1 and a finite rho >= 0.")
         if not math.isfinite(reset_entropy) or reset_entropy < 0:
@@ -37,20 +38,22 @@ class SAR:
         self.rho = rho
         self.margin_fraction = margin_fraction
         self.reset_entropy = reset_entropy
+        self.output_mode = output_mode
         self.ema = None
         self.steps = self.skipped = self.resets = self.samples = 0
 
     @staticmethod
-    def pixel_entropy(logits, valid):
+    def pixel_entropy(logits, valid, output_mode="softmax"):
         pixels = logits.movedim(1, -1)[valid]
-        return -(pixels.softmax(1) * pixels.log_softmax(1)).sum(1)
+        return pixel_entropy(pixels, output_mode)
 
     @torch.enable_grad()
     def __call__(self, image, valid):
         self.optimizer.zero_grad(set_to_none=True)
         logits = self.model(image)
-        margin = self.margin_fraction * math.log(logits.shape[1])
-        entropy = self.pixel_entropy(logits, valid)
+        classes = 2 if self.output_mode == "sigmoid" else logits.shape[1]
+        margin = self.margin_fraction * math.log(classes)
+        entropy = self.pixel_entropy(logits, valid, self.output_mode)
         reliable = entropy < margin
         self.samples += 1
         if not reliable.any():
@@ -68,7 +71,7 @@ class SAR:
 
         self.optimizer.zero_grad(set_to_none=True)
         try:
-            second_entropy = self.pixel_entropy(self.model(image), valid)[reliable]
+            second_entropy = self.pixel_entropy(self.model(image), valid, self.output_mode)[reliable]
             second_reliable = second_entropy < margin
             if not second_reliable.any():
                 self.skipped += 1

@@ -74,24 +74,54 @@ def image_tensor(rgb, normalization="imagenet"):
     return (image - mean) / std
 
 
-def segmentation_loss(logits, target):
-    probs = logits.softmax(dim=1)
+def fundus_structure_targets(target):
+    cup = target == 2
+    return torch.stack(((target == 1) | cup, cup), dim=-3)
+
+
+def segmentation_loss(logits, target, *, output_mode="softmax"):
     valid = target != IGNORE
-    if logits.shape[1] == 2:
-        pred = probs[:, 1:2]
-        actual = target[:, None] == 1
+    if output_mode == "sigmoid":
+        pred = logits.sigmoid()
+        actual = fundus_structure_targets(target).to(logits.dtype)
+        valid_pixels = valid[:, None]
+        bce = F.binary_cross_entropy_with_logits(logits, actual, reduction="none")
+        classification_loss = (bce * valid_pixels).sum() / (valid.sum() * logits.shape[1]).clamp_min(1)
     else:
-        pred = torch.stack((probs[:, 1] + probs[:, 2], probs[:, 2]), dim=1)
-        actual = torch.stack(((target == 1) | (target == 2), target == 2), dim=1)
+        probs = logits.softmax(dim=1)
+        classification_loss = F.cross_entropy(logits, target, ignore_index=IGNORE)
+        if logits.shape[1] == 2:
+            pred = probs[:, 1:2]
+            actual = target[:, None] == 1
+        else:
+            pred = torch.stack((probs[:, 1] + probs[:, 2], probs[:, 2]), dim=1)
+            actual = fundus_structure_targets(target)
     pred = pred * valid[:, None]
     intersection = (pred * actual).sum(dim=(-2, -1))
     total = pred.sum(dim=(-2, -1)) + actual.sum(dim=(-2, -1))
     dice = (2 * intersection + 1e-6) / (total + 1e-6)
-    return F.cross_entropy(logits, target, ignore_index=IGNORE) + 1 - dice.mean()
+    return classification_loss + 1 - dice.mean()
 
 
-def structure_masks(prediction, target, groups):
+def decode_prediction(logits, output_mode):
+    if output_mode == "sigmoid":
+        return logits.sigmoid() >= 0.5
+    return logits.argmax(dim=1)
+
+
+def pixel_entropy(logits, output_mode):
+    if output_mode == "sigmoid":
+        foreground = logits.sigmoid() * F.logsigmoid(logits)
+        background = (-logits).sigmoid() * F.logsigmoid(-logits)
+        return -(foreground + background).mean(dim=1)
+    return -(logits.softmax(dim=1) * logits.log_softmax(dim=1)).sum(dim=1)
+
+
+def structure_masks(prediction, target, groups, *, output_mode="softmax"):
     valid = target != IGNORE
+    if output_mode == "sigmoid":
+        yield from zip(prediction & valid, fundus_structure_targets(target))
+        return
     for labels in groups:
         pred = torch.zeros_like(valid)
         actual = torch.zeros_like(valid)
@@ -105,8 +135,9 @@ def binary_overlap(prediction, target):
     return (prediction & target).sum().item(), (prediction | target).sum().item()
 
 
-def overlap_counts(prediction, target, groups=tuple(STRUCTURES["fundus"].values())):
-    return [binary_overlap(pred, actual) for pred, actual in structure_masks(prediction, target, groups)]
+def overlap_counts(prediction, target, groups=tuple(STRUCTURES["fundus"].values()), *, output_mode="softmax"):
+    return [binary_overlap(pred, actual) for pred, actual in
+            structure_masks(prediction, target, groups, output_mode=output_mode)]
 
 
 def dice_score(intersection, union):
@@ -117,5 +148,6 @@ def iou_score(intersection, union):
     return intersection / union if union else 1.0
 
 
-def image_dice(prediction, target, groups=tuple(STRUCTURES["fundus"].values())):
-    return [dice_score(intersection, union) for intersection, union in overlap_counts(prediction, target, groups)]
+def image_dice(prediction, target, groups=tuple(STRUCTURES["fundus"].values()), *, output_mode="softmax"):
+    counts = overlap_counts(prediction, target, groups, output_mode=output_mode)
+    return [dice_score(intersection, union) for intersection, union in counts]

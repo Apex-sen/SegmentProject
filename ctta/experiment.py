@@ -11,8 +11,8 @@ from torch.utils.data import DataLoader, Dataset
 from .data import csv_writer, domain_settings, load_domain_mask, load_image, read_manifest, write_csv
 from .methods import METHOD_REGISTRY, SourceOnly, tensor_digest
 from .metrics import hd95
-from .model import (NUM_CLASSES, STRUCTURES, ResUNet34, binary_overlap, dice_score, image_dice,
-                    image_tensor, iou_score, segmentation_loss, structure_masks)
+from .model import (NUM_CLASSES, STRUCTURES, ResUNet34, binary_overlap, decode_prediction, dice_score,
+                    image_dice, image_tensor, iou_score, segmentation_loss, structure_masks)
 
 
 METRIC_COLUMNS = {
@@ -78,7 +78,8 @@ class SourceDataset(Dataset):
 
 
 def build_model(config, device, *, imagenet_weights=False):
-    model = ResUNet34(imagenet_weights=imagenet_weights, num_classes=NUM_CLASSES[config.get("task", "fundus")])
+    num_classes = 2 if config.get("output_mode") == "sigmoid" else NUM_CLASSES[config.get("task", "fundus")]
+    model = ResUNet34(imagenet_weights=imagenet_weights, num_classes=num_classes)
     memory_format = torch.channels_last if config["experiment"].get("channels_last") else torch.preserve_format
     return model.to(device=device, memory_format=memory_format)
 
@@ -87,6 +88,7 @@ def train(config, run_dir, device, smoke, epochs_override, *, batch_size_overrid
     seed = config["seed"]
     task = config.get("task", "fundus")
     structures = STRUCTURES[task]
+    output_mode = config.get("output_mode", "softmax")
     torch.manual_seed(seed)
     torch.backends.cudnn.benchmark = False
     torch.backends.cudnn.deterministic = True
@@ -123,7 +125,7 @@ def train(config, run_dir, device, smoke, epochs_override, *, batch_size_overrid
         total_loss = 0.0
         for image, target in train_loader:
             optimizer.zero_grad(set_to_none=True)
-            loss = segmentation_loss(model(image.to(device)), target.to(device))
+            loss = segmentation_loss(model(image.to(device)), target.to(device), output_mode=output_mode)
             if not torch.isfinite(loss):
                 raise FloatingPointError(f"Non-finite source training loss at epoch {epoch}.")
             loss.backward()
@@ -138,8 +140,9 @@ def train(config, run_dir, device, smoke, epochs_override, *, batch_size_overrid
             with torch.inference_mode():
                 scores = []
                 for images, targets in val_loader:
-                    predictions = model(images.to(device)).argmax(dim=1).cpu()
-                    scores.extend(image_dice(pred, target, structures.values()) for pred, target in zip(predictions, targets))
+                    predictions = decode_prediction(model(images.to(device)), output_mode).cpu()
+                    scores.extend(image_dice(pred, target, structures.values(), output_mode=output_mode)
+                                  for pred, target in zip(predictions, targets))
             validation_dice = dict(zip(structures, map(mean, zip(*scores))))
             average = mean(validation_dice.values())
             metrics = {f"val_{structure}_dice": score for structure, score in validation_dice.items()}
@@ -151,7 +154,8 @@ def train(config, run_dir, device, smoke, epochs_override, *, batch_size_overrid
                 best_score = average
             temporary = ckpt_path.with_suffix(".pt.tmp")
             torch.save({"state_dict": model.state_dict(), "task": task, "source": config["source"],
-                        "image_size": config["image_size"], "seed": seed, "epoch": epoch, **preprocessing,
+                        "image_size": config["image_size"], "seed": seed, "epoch": epoch,
+                        "output_mode": output_mode, **preprocessing,
                         "smoke": smoke, "imagenet_weights": imagenet_weights, **split_metadata, **metrics}, temporary)
             temporary.replace(ckpt_path)
         write_csv(run_dir / "source_training.csv", history)
@@ -167,6 +171,7 @@ def score_stream(config, predict, samples, method, device, per_image):
     trainable = predict.adapted_parameter_names
     task = config.get("task", "fundus")
     structures = STRUCTURES[task]
+    output_mode = config.get("output_mode", "softmax")
 
     def state():
         return {"model_sha256": tensor_digest(model.state_dict().items()), **predict.state_summary()}
@@ -202,14 +207,15 @@ def score_stream(config, predict, samples, method, device, per_image):
             rgb, valid, geometry = load_image(root / sample.image, size, resize_mode=resize_mode)
             image = image_tensor(rgb, normalization).unsqueeze(0).to(device)
             valid_pixels = torch.from_numpy(valid).unsqueeze(0).to(device)
-            prediction = predict(image, valid_pixels).argmax(dim=1)[0].cpu()
+            prediction = decode_prediction(predict(image, valid_pixels), output_mode)[0].cpu()
             target, labels = load_domain_mask(root / sample.mask, size, geometry, settings, include_labels=True)
             scores = [None] * len(structures)
             image_ious = [None] * len(structures)
             distances = [None] * len(structures)
             _, width, height, left, top = geometry
             region = (slice(top, top + height), slice(left, left + width))
-            masks = structure_masks(prediction[region], torch.from_numpy(target[region]), structures.values())
+            masks = structure_masks(prediction[(..., *region)], torch.from_numpy(target[region]), structures.values(),
+                                    output_mode=output_mode)
             for index, (labels_for_structure, (pred, actual)) in enumerate(zip(structures.values(), masks)):
                 if partial_annotations and labels_for_structure[0] not in labels:
                     continue
@@ -310,6 +316,9 @@ def evaluate(config, run_dir, device, smoke, methods, output, *, checkpoint_path
     checkpoint_task = checkpoint.get("task", "fundus")
     if checkpoint_task != task:
         raise ValueError(f"Checkpoint task is {checkpoint_task!r}, expected {task!r}.")
+    output_mode = config.get("output_mode", "softmax")
+    if checkpoint.get("output_mode", "softmax") != output_mode:
+        raise ValueError(f"Checkpoint output_mode does not match {output_mode!r}.")
     for key, expected in (("source", config["source"]), ("image_size", config["image_size"]), ("smoke", smoke)):
         if checkpoint[key] != expected:
             raise ValueError(f"Checkpoint {key} is {checkpoint[key]!r}, expected {expected!r}.")
@@ -372,6 +381,7 @@ def evaluate(config, run_dir, device, smoke, methods, output, *, checkpoint_path
         checkpoint_sha256=file_sha256(checkpoint_path), summary_csv_sha256=file_sha256(summary_path),
         target_stream_sha256=hashlib.sha256(sequence.encode("utf-8")).hexdigest(),
         task=task, source=config["source"], targets=config["targets"], image_size=config["image_size"],
+        output_mode=output_mode, sigmoid_threshold=0.5 if output_mode == "sigmoid" else None,
         **preprocessing,
         device=str(device), torch_version=torch.__version__, smoke=smoke,
         shared_target_stream=True, method_settings=methods, methods=reports,
