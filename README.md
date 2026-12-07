@@ -128,6 +128,49 @@ HD95 在去除补边的二维评估网格上计算，单位为像素。使用四
 
 TENT 使用当前样本的 BN 统计和像素预测熵，只优化 BN 的仿射参数。当前样本用优化前的 logits 评分，更新留给下一张图。跨域沿用模型和优化器状态。评估阶段在方法返回预测后读取目标掩码并评分。开启 `benchmark_disc_roi_size` 的眼底实验还会在离线数据准备阶段使用标注中的视盘外接框中心裁剪 ROI。
 
+## Sigmoid 基准中的 TACT 与 GraTa-continual
+
+两个方法可从眼底、息肉和前列腺的 sigmoid 复现入口选择。每种方法独立加载同一份源权重，按指定顺序逐图评估。GraTa 的强度增强依赖 BatchGenerators。
+
+`--targets` 按各入口的域代码指定目标顺序，`--max-target-samples 4` 将每个目标域限制为前 4 张。省略这两个选项后按各入口的默认顺序遍历全部非源域。`summary.csv` 记录 DSC、空预测数以及有标注前景但预测为空的数量。各方法的 `per_image.csv` 记录逐图结果，`provenance.json` 记录权重来源与跨域状态。
+
+~~~powershell
+python -m fundus_benchmark.reproduce_vptta_rim --official-data-root VPTTA/VPTTA/OPTIC/data --checkpoint runs/fundus_official_200ep_all_methods/A_RIM-ONE-r3/last-Res_Unet.pth --methods source_only tact grata_continual --output runs/fundus_rim_tact_grata_full --device auto
+python -m fundus_benchmark.reproduce_vptta_polyp --local-data-root data/PolypData --checkpoint runs/polyp_local_200ep_paired_all/D_Kvasir-SEG/last-Res_Unet.pth --sources D --methods source_only tact grata_continual --output runs/polyp_tact_grata_full --device auto
+python -m fundus_benchmark.reproduce_vptta_prostate --official-data-root data/ProstateSlice --checkpoint runs/prostate_official_200ep_all_methods/F_UCL/last-Res_Unet.pth --sources F --methods source_only tact grata_continual --output runs/prostate_tact_grata_full --device auto
+~~~
+
+- 息肉示例使用 Kvasir-SEG 的配对增强权重，目标域依次为 BKAI、CVC-ClinicDB 和 ETIS-LaribPolypDB。前列腺示例使用 UCL 权重，目标域依次为 BIDMC、BMC、HK、I2CVB 和 RUNMC。将作者的压缩包解压到 `data/ProstateSlice` 可取得 CSV 和切片。 [TACT 数据来源](https://github.com/M4cheal/TACT#data-preparation)
+- TACT 在第一阶段累积稀疏更新与 BN 统计，第二阶段用临时参数和 BN 缓冲区生成当前图预测。第二阶段的 AdamW 步借用第一阶段的动量，细化参数和动量仅用于当前图。像素队列用低不确定性特征填充，积累至至少两个类别后参与对比损失。 [TACT 论文](https://ieeexplore.ieee.org/abstract/document/11697811) · [作者实现](https://github.com/M4cheal/TACT)
+- 前列腺继续使用本地权重对应的三通道灰度复制输入。TACT 的空间遮挡同时施加到三个副本上。 [TACT 作者的前列腺实现](https://github.com/M4cheal/TACT/blob/main/Prostate/TACT.py)
+- GraTa-continual 按作者的熵与一致性目标做梯度对齐。作者脚本只覆盖眼底，并在目标域间重载源权重。本项目把同一更新规则移植到息肉和前列腺，并让 BN 仿射参数、Adam 状态与增强随机序列贯穿测试流。 [GraTa 作者实现](https://github.com/Chen-Ziyang/GraTa/blob/main/GraTa-master/TTA.py#L205)
+
+## 复现基准的归一化对照
+
+眼底、息肉和前列腺三个 `fundus_benchmark` 入口共用 `--image-normalization {minmax,imagenet}`，默认 `minmax`。它同时控制增强后的源训练图像和目标评估图像。`imagenet` 用固定的 ImageNet RGB 均值与标准差。前列腺切片先按原始整数像素格式的固定尺度转换，再复制为三个通道。
+
+下面以 RIM-ONE-r3 为源域，从相同随机初始化各训练一套权重，然后分别评估八种方法。两次运行使用不同的输出目录，其他设置相同。
+
+```powershell
+foreach ($norm in @("minmax", "imagenet")) {
+    python -m fundus_benchmark.reproduce_vptta_rim --official-data-root VPTTA/VPTTA/OPTIC/data --sources A --targets B C D E --random-init --seed 42 --epochs 200 --methods all --image-normalization $norm --device auto --output "runs/fundus_norm_$norm"
+}
+```
+
+复用项目既有 ImageNet 主干初始化协议时，两组都用同一个 `--backbone-weights` 文件替代 `--random-init`。息肉可以使用 `reproduce_vptta_polyp --local-data-root data/PolypData --sources D --targets A B C --source-augmentation paired`，前列腺可以使用 `reproduce_vptta_prostate --official-data-root data/ProstateSlice --sources F --targets A B C D E`，归一化与训练参数沿用上面的配对设置。
+
+用 `--checkpoint` 重评估时，`--image-normalization` 需与源训练匹配。旧版无归一化记录的权重按 `minmax` 读取。两组的 `provenance.json` 会记录 `image_normalization` 和 `target_stream_sha256`，可用后者确认目标域和逐图顺序一致。对照两份 `summary.csv` 中同一方法的 `mean_dice`、`delta_vs_source_only_pp`，以及各目标域的漏分数。
+
+## 按源域验证 Dice 保存和评估权重
+
+眼底、息肉和前列腺的 200 轮入口都支持 `--validation-fraction`。指定正值后，先从源域划出验证集，每轮用冻结模型计算验证 Dice。眼底用 OD 和 OC 的均值，息肉与前列腺用前景 Dice。训练保存验证 Dice 最高的 `best-Res_Unet.pth` 和最后一轮的 `last-Res_Unet.pth`，结束后加载 `best` 完成跨域评估。验证 Dice 并列时选较早的一轮。`pretrain-Res_Unet.pth` 对应最低训练损失。
+
+```powershell
+python -m fundus_benchmark.reproduce_vptta_rim --official-data-root VPTTA/VPTTA/OPTIC/data --sources A --random-init --validation-fraction 0.20 --methods all --device auto --output runs/fundus_rim_val_best
+```
+
+划分使用 `--seed`，有患者编号时按患者分组，其余眼底和息肉数据按图像划分。作者的前列腺 CSV 按原发布分区和病例编号识别病例。本地前列腺清单启用验证时需要提供 `patient_id` 列。`source_split.csv` 保存划分，`source_training.csv` 记录每轮验证 Dice，`provenance.json` 记录实际评估的权重与轮次。默认验证比例为 0，沿用全源域训练与最后一轮评估。用 `--checkpoint` 指定同一次训练的 `last-Res_Unet.pth` 并设置新的输出目录，即可重跑最后一轮的对照。
+
 ## 官方实现逐步对齐
 
 在 PowerShell 中把 [TENT 作者的 tent.py](https://github.com/DequanWang/tent/blob/master/tent.py) 下载到临时目录，再运行以下检查。它会对齐两次更新的损失、logits、参数和优化器状态，并生成 `verification_reference.json`。
