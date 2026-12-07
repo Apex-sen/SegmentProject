@@ -1,0 +1,388 @@
+diff --git a/OPTIC/train_source.py b/OPTIC/train_source.py
+index 1617506..27079bb 100644
+--- a/OPTIC/train_source.py
++++ b/OPTIC/train_source.py
+@@ -3,7 +3,6 @@ import torch
+ import numpy as np
+ import argparse, sys, datetime
+ from config import *
+-from torchnet import meter
+ from networks.ResUnet import ResUnet
+ from torch.utils.data import DataLoader
+ from utils.metrics import calculate_metrics
+@@ -121,14 +120,13 @@ class TrainSource:
+         metrics_test = [[], [], [], []]
+         metric_dict = ['Disc_Dice', 'Disc_ASD', 'Cup_Dice', 'Cup_ASD']
+         best_loss, best_epoch = np.inf, 0
+-        loss_meter = meter.AverageValueMeter()
+ 
+         for epoch in range(self.num_epochs):
+             self.model.train()
+             print("Epoch:{}/{}".format(epoch + 1, self.num_epochs))
+             print("Source Pretraining...")
+             print("Learning rate: " + str(self.optimizer.param_groups[0]["lr"]))
+-            loss_meter.reset()
++            mean_loss = 0.0
+ 
+             for batch, data in enumerate(self.source_train_loader):
+                 x, y = data['data'], data['mask']
+@@ -143,7 +141,7 @@ class TrainSource:
+                 loss.backward()
+                 self.optimizer.step()
+ 
+-                loss_meter.add(loss.item())
++                mean_loss += (loss.item() - mean_loss) / (batch + 1)
+                 seg_output = torch.sigmoid(pred)
+                 metrics = calculate_metrics(seg_output.detach().cpu(), y.detach().cpu())
+                 for i in range(len(metrics)):
+@@ -153,7 +151,7 @@ class TrainSource:
+             if self.scheduler is not None:
+                 self.scheduler.step()
+ 
+-            print("Train ———— Total Loss:{:.8f}".format(loss_meter.value()[0]))
++            print("Train ———— Total Loss:{:.8f}".format(mean_loss))
+             metrics_y = np.mean(metrics_test, axis=1)
+             print_test_metric = {}
+             for i in range(len(metrics_y)):
+@@ -162,8 +160,8 @@ class TrainSource:
+             print('*****'*10)
+ 
+             # Save Model
+-            if best_loss > loss_meter.value()[0]:
+-                best_loss = loss_meter.value()[0]
++            if best_loss > mean_loss:
++                best_loss = mean_loss
+                 best_epoch = (epoch + 1)
+                 torch.save(self.model.state_dict(), self.model_path + '/' + 'pretrain-Res_Unet.pth')
+ 
+diff --git a/OPTIC/vptta.py b/OPTIC/vptta.py
+index 97bf894..cb47b8c 100644
+--- a/OPTIC/vptta.py
++++ b/OPTIC/vptta.py
+@@ -3,11 +3,11 @@ import torch
+ import numpy as np
+ import argparse, sys, datetime
+ from config import Logger
+-from torch.autograd import Variable
+ from utils.convert import AdaBN
+ from utils.memory import Memory
+ from utils.prompt import Prompt
+ from utils.metrics import calculate_metrics
++from networks.ResUnet import ResUnet as SourceResUnet
+ from networks.ResUnet_TTA import ResUnet
+ from torch.utils.data import DataLoader
+ from dataloaders.OPTIC_dataloader import OPTIC_dataset
+@@ -21,8 +21,9 @@ torch.set_num_threads(1)
+ class VPTTA:
+     def __init__(self, config):
+         # Save Log
++        self.source_only = getattr(config, 'source_only', False)
+         time_now = datetime.datetime.now().__format__("%Y%m%d_%H%M%S_%f")
+-        log_root = os.path.join(config.path_save_log, 'VPTTA')
++        log_root = os.path.join(config.path_save_log, 'SourceOnly' if self.source_only else 'VPTTA')
+         if not os.path.exists(log_root):
+             os.makedirs(log_root)
+         log_path = os.path.join(log_root, time_now + '.log')
+@@ -75,20 +76,30 @@ class VPTTA:
+         self.build_model()
+ 
+         # Memory Bank
+-        self.neighbor = config.neighbor
+-        self.memory_bank = Memory(size=config.memory_size, dimension=self.prompt.data_prompt.numel())
++        if not self.source_only:
++            self.neighbor = config.neighbor
++            self.memory_bank = Memory(size=config.memory_size, dimension=self.prompt.data_prompt.numel())
+ 
+         # Print Information
+         for arg, value in vars(config).items():
+             print(f"{arg}: {value}")
+-        self.print_prompt()
++        if not self.source_only:
++            self.print_prompt()
+         print('***' * 20)
+ 
+     def build_model(self):
+-        self.prompt = Prompt(prompt_alpha=self.prompt_alpha, image_size=self.image_size).to(self.device)
+-        self.model = ResUnet(resnet=self.backbone, num_classes=self.out_ch, pretrained=False, newBN=AdaBN, warm_n=self.warm_n).to(self.device)
+-        checkpoint = torch.load(os.path.join(self.load_model, 'last-Res_Unet.pth'))
++        if self.source_only:
++            self.model = SourceResUnet(resnet=self.backbone, num_classes=self.out_ch, pretrained=False).to(self.device)
++        else:
++            self.model = ResUnet(resnet=self.backbone, num_classes=self.out_ch, pretrained=False,
++                                 newBN=AdaBN, warm_n=self.warm_n).to(self.device)
++        checkpoint = torch.load(os.path.join(self.load_model, 'last-Res_Unet.pth'), map_location='cpu')
+         self.model.load_state_dict(checkpoint, strict=True)
++        self.model.eval()
++        if self.source_only:
++            return
++
++        self.prompt = Prompt(prompt_alpha=self.prompt_alpha, image_size=self.image_size).to(self.device)
+ 
+         if self.optim == 'SGD':
+             self.optimizer = torch.optim.SGD(
+@@ -112,56 +123,51 @@ class VPTTA:
+             num_params += p.numel()
+         print("The number of total parameters: {}".format(num_params))
+ 
++    def adapt_and_predict(self, x):
++        self.prompt.train()
++        self.model.change_BN_status(new_sample=True)
++
++        if len(self.memory_bank.memory.keys()) >= self.neighbor:
++            _, low_freq = self.prompt(x)
++            init_data, _ = self.memory_bank.get_neighbours(keys=low_freq.cpu().numpy(), k=self.neighbor)
++        else:
++            init_data = torch.ones((1, 3, self.prompt.prompt_size, self.prompt.prompt_size)).data
++        self.prompt.update(init_data)
++
++        for _ in range(self.iters):
++            prompt_x, _ = self.prompt(x)
++            self.model(prompt_x)
++            times, bn_loss = 0, 0
++            for module in self.model.modules():
++                if isinstance(module, AdaBN):
++                    bn_loss += module.bn_loss
++                    times += 1
++            loss = bn_loss / times
++            self.optimizer.zero_grad()
++            loss.backward()
++            self.optimizer.step()
++            self.model.change_BN_status(new_sample=False)
++
++        self.prompt.eval()
++        with torch.no_grad():
++            prompt_x, low_freq = self.prompt(x)
++            pred_logit, _, _ = self.model(prompt_x)
++        self.memory_bank.push(keys=low_freq.cpu().numpy(), logits=self.prompt.data_prompt.detach().cpu().numpy())
++        return pred_logit
++
+     def run(self):
+         metric_dict = ['Disc_Dice', 'Disc_ASD', 'Cup_Dice', 'Cup_ASD']
+-
+-        # Valid on Target
+         metrics_test = [[], [], [], []]
+-
+-        for batch, data in enumerate(self.target_test_loader):
+-            x, y = data['data'], data['mask']
+-            x = torch.from_numpy(x).to(dtype=torch.float32)
+-            y = torch.from_numpy(y).to(dtype=torch.float32)
+-
+-            x, y = Variable(x).to(self.device), Variable(y).to(self.device)
+-
+-            self.model.eval()
+-            self.prompt.train()
+-            self.model.change_BN_status(new_sample=True)
+-
+-            # Initialize Prompt
+-            if len(self.memory_bank.memory.keys()) >= self.neighbor:
+-                _, low_freq = self.prompt(x)
+-                init_data, score = self.memory_bank.get_neighbours(keys=low_freq.cpu().numpy(), k=self.neighbor)
++        self.model.eval()
++
++        for data in self.target_test_loader:
++            x = torch.from_numpy(data['data']).to(device=self.device, dtype=torch.float32)
++            y = torch.from_numpy(data['mask']).to(dtype=torch.float32)
++            if self.source_only:
++                with torch.no_grad():
++                    pred_logit, _ = self.model(x)
+             else:
+-                init_data = torch.ones((1, 3, self.prompt.prompt_size, self.prompt.prompt_size)).data
+-            self.prompt.update(init_data)
+-
+-            # Train Prompt for n iters (1 iter in our VPTTA)
+-            for tr_iter in range(self.iters):
+-                prompt_x, _ = self.prompt(x)
+-                self.model(prompt_x)
+-                times, bn_loss = 0, 0
+-                for nm, m in self.model.named_modules():
+-                    if isinstance(m, AdaBN):
+-                        bn_loss += m.bn_loss
+-                        times += 1
+-                loss = bn_loss / times
+-
+-                self.optimizer.zero_grad()
+-                loss.backward()
+-                self.optimizer.step()
+-                self.model.change_BN_status(new_sample=False)
+-
+-            # Inference
+-            self.model.eval()
+-            self.prompt.eval()
+-            with torch.no_grad():
+-                prompt_x, low_freq = self.prompt(x)
+-                pred_logit, fea, head_input = self.model(prompt_x)
+-
+-            # Update the Memory Bank
+-            self.memory_bank.push(keys=low_freq.cpu().numpy(), logits=self.prompt.data_prompt.detach().cpu().numpy())
++                pred_logit = self.adapt_and_predict(x)
+ 
+             # Calculate the metrics
+             seg_output = torch.sigmoid(pred_logit)
+@@ -204,6 +210,7 @@ if __name__ == '__main__':
+     # Training
+     parser.add_argument('--batch_size', type=int, default=1)
+     parser.add_argument('--iters', type=int, default=1)
++    parser.add_argument('--source-only', action='store_true', help='Evaluate the frozen source model on the target datasets.')
+ 
+     # Hyperparameters in memory bank, prompt, and warm-up statistics
+     parser.add_argument('--memory_size', type=int, default=40)
+diff --git a/VPTTA_OPTIC.sh b/VPTTA_OPTIC.sh
+index 92fbdd2..e60fd91 100644
+--- a/VPTTA_OPTIC.sh
++++ b/VPTTA_OPTIC.sh
+@@ -1,12 +1,16 @@
+ #!/bin/bash
++set -euo pipefail
+ 
+-#Please modify the following roots to yours.
+-dataset_root=/media/userdisk0/zychen/Datasets/Fundus
+-model_root=/media/userdisk0/zychen/RandomTIMDA/OPTIC/models/
+-path_save_log=/media/userdisk0/zychen/RandomTIMDA/OPTIC/logs/
++script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
++dataset_root=${DATASET_ROOT:-"$script_dir/OPTIC/data"}
++model_root=${MODEL_ROOT:-"$script_dir/OPTIC/models"}
++path_save_log=${LOG_ROOT:-"$script_dir/OPTIC/logs"}
++python_cmd=${PYTHON:-python}
++device=${DEVICE:-cuda:0}
++workers=${NUM_WORKERS:-8}
+ 
+ #Dataset [RIM_ONE_r3, REFUGE, ORIGA, REFUGE_Valid, Drishti_GS]
+-Source=RIM_ONE_r3
++Source=${SOURCE:-RIM_ONE_r3}
+ 
+ #Optimizer
+ optimizer=Adam
+@@ -18,10 +22,15 @@ neighbor=16
+ prompt_alpha=0.01
+ warm_n=5
+ 
+-#Command
+-cd OPTIC
+-CUDA_VISIBLE_DEVICES=0 python vptta.py \
+---dataset_root $dataset_root --model_root $model_root --path_save_log $path_save_log \
+---Source_Dataset $Source \
+---optimizer $optimizer --lr $lr \
+---memory_size $memory_size --neighbor $neighbor --prompt_alpha $prompt_alpha --warm_n $warm_n
+\ No newline at end of file
++common_args=(--dataset_root "$dataset_root" --path_save_log "$path_save_log"
++             --Source_Dataset "$Source" --device "$device" --num_workers "$workers")
++
++if [[ ${TRAIN_SOURCE:-0} == 1 ]]; then
++    "$python_cmd" -u "$script_dir/OPTIC/train_source.py" "${common_args[@]}" \
++        --path_save_model "$model_root" --num_epochs "${EPOCHS:-200}"
++fi
++
++"$python_cmd" -u "$script_dir/OPTIC/vptta.py" "${common_args[@]}" --model_root "$model_root" --source-only
++"$python_cmd" -u "$script_dir/OPTIC/vptta.py" "${common_args[@]}" --model_root "$model_root" \
++    --optimizer "$optimizer" --lr "$lr" --memory_size "$memory_size" --neighbor "$neighbor" \
++    --prompt_alpha "$prompt_alpha" --warm_n "$warm_n" --iters 1
+diff --git a/OPTIC/prepare_local_data.py b/OPTIC/prepare_local_data.py
+new file mode 100644
+index 0000000..25f721d
+--- /dev/null
++++ b/OPTIC/prepare_local_data.py
+@@ -0,0 +1,104 @@
++"""Export the prepared local fundus manifest in the original OPTIC CSV format."""
++
++import argparse
++import csv
++from pathlib import Path
++from tempfile import TemporaryDirectory
++
++import numpy as np
++from PIL import Image
++
++
++DOMAINS = {
++    'RIM-ONE-r3': 'RIM_ONE_r3',
++    'REFUGE-Train': 'REFUGE',
++    'ORIGA': 'ORIGA',
++    'REFUGE-Val-Test': 'REFUGE_Valid',
++    'Drishti-GS': 'Drishti_GS',
++}
++ROI_SIZE = (512, 512)
++
++
++def export_image(image_path, stage, relative_path):
++    with Image.open(image_path) as image:
++        if image.size != ROI_SIZE:
++            raise ValueError(f'Expected a prepared {ROI_SIZE} ROI: {image_path}')
++        if image.mode == 'RGB':
++            return image_path.resolve().as_posix()
++
++        # The benchmark converts images to RGB. OPTIC expects RGB on disk.
++        target_path = stage / relative_path
++        target_path.parent.mkdir(parents=True, exist_ok=True)
++        image.convert('RGB').save(target_path)
++    return relative_path.as_posix()
++
++
++def export_mask(mask_path, output_path, domain):
++    with Image.open(mask_path) as mask:
++        if mask.size != ROI_SIZE:
++            raise ValueError(f'Expected a prepared {ROI_SIZE} mask: {mask_path}')
++        # Read the indices of palette PNGs before applying any color conversion.
++        labels = np.asarray(mask)
++        background, rim, cup = (255, 128, 0) if domain.startswith('REFUGE-') else (0, 1, 2)
++        if labels.ndim != 2 or not set(np.unique(labels)) <= {background, rim, cup}:
++            raise ValueError(f'Unexpected local mask encoding: {mask_path}')
++        gray = np.full(labels.shape, 255, dtype=np.uint8)
++        gray[labels == rim] = 128
++        gray[labels == cup] = 0
++
++    output_path.parent.mkdir(parents=True, exist_ok=True)
++    Image.fromarray(gray).save(output_path)
++
++
++def write_pairs(csv_path, pairs):
++    with csv_path.open('w', encoding='utf-8', newline='') as stream:
++        writer = csv.writer(stream)
++        writer.writerow(('image', 'mask'))
++        writer.writerows(pairs)
++
++
++def prepare(manifest, data_root, output):
++    if output.exists():
++        raise FileExistsError(f'Choose a new output directory: {output}')
++    output.parent.mkdir(parents=True, exist_ok=True)
++    cohorts = {name: [] for name in DOMAINS.values()}
++
++    with TemporaryDirectory(prefix='.optic-export-', dir=output.parent) as temporary_dir:
++        stage = Path(temporary_dir) / 'data'
++        stage.mkdir()
++        with manifest.open(encoding='utf-8-sig', newline='') as stream:
++            for row in csv.DictReader(stream):
++                domain = row['domain']
++                if domain not in DOMAINS:
++                    raise ValueError(f'Unexpected domain in manifest: {domain}')
++                name = DOMAINS[domain]
++                filename = f'{len(cohorts[name]) + 1:04d}.png'
++                image = export_image(data_root / row['image'], stage, Path('images', name, filename))
++                mask = Path('masks', name, filename)
++                export_mask(data_root / row['mask'], stage / mask, domain)
++                cohorts[name].append((image, mask.as_posix()))
++
++        for name, pairs in cohorts.items():
++            if not pairs:
++                raise ValueError(f'The manifest has no samples for {name}.')
++            if name == 'REFUGE_Valid':
++                write_pairs(stage / 'REFUGE_Valid.csv', pairs)
++            else:
++                # OPTIC concatenates these CSVs. One populated file preserves the original stream order.
++                write_pairs(stage / f'{name}_train.csv', pairs)
++                write_pairs(stage / f'{name}_test.csv', [])
++
++        stage.rename(output)
++
++    for name, pairs in cohorts.items():
++        print(f'{name}: {len(pairs)} image-mask pairs')
++    print(f'OPTIC dataset root: {output}')
++
++
++if __name__ == '__main__':
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument('--manifest', type=Path, required=True)
++    parser.add_argument('--data-root', type=Path, required=True)
++    parser.add_argument('--output', type=Path, required=True)
++    args = parser.parse_args()
++    prepare(args.manifest.resolve(), args.data_root.resolve(), args.output.resolve())
