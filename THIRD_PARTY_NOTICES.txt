@@ -5,6 +5,9 @@ Copyright (c) 2021 Dequan Wang and Evan Shelhamer (TENT, also used by CoTTA)
 Copyright (c) 2021 David Samuel (SAM, used by SAR)
 Copyright (c) 2024 Ziyang Chen (VPTTA)
 
+The polyp benchmark adapts PraNet and Res2Net-v1b from
+https://github.com/Chen-Ziyang/VPTTA/tree/7e0a3776100d1350cd2bd0c9c3431522c5940027/POLYP/networks
+
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
 in the Software without restriction, including without limitation the rights

@@ -39,7 +39,7 @@ class VPTTA:
 
     def __init__(self, model, learning_rate=0.05, beta1=0.9, beta2=0.99,
                  prompt_alpha=0.01, warmup=5, memory_size=40, neighbors=16, iterations=1,
-                 encoder_only=False):
+                 encoder_only=False, encoder_path=None):
         if not (0 < prompt_alpha <= 1 and math.isfinite(warmup) and warmup > 0
                 and type(memory_size) is int and type(neighbors) is int and 1 <= neighbors <= memory_size
                 and type(iterations) is int and iterations >= 1):
@@ -49,7 +49,11 @@ class VPTTA:
         self.norms = []
         encoder_blocks = {"stem", "layer1", "layer2", "layer3", "layer4"}
         for name, norm in list(model.named_modules()):
-            if isinstance(norm, nn.BatchNorm2d) and (not encoder_only or name.split(".", 1)[0] in encoder_blocks):
+            if encoder_path is not None and not name.startswith(f"{encoder_path}."):
+                continue
+            if encoder_only and encoder_path is None and name.split(".", 1)[0] not in encoder_blocks:
+                continue
+            if isinstance(norm, nn.BatchNorm2d):
                 if not name:
                     raise ValueError("VPTTA cannot replace the root module.")
                 replacement = WarmupBatchNorm(norm)

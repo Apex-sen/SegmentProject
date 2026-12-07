@@ -190,6 +190,7 @@ class Benchmark:
     local_data_mode: str
     source_augmentation: str = "legacy"
     imagenet_dataset: Callable | None = None
+    model_factory: Callable[[str], nn.Module] | None = None
 
     def make_dataset(self, rows, official, image_normalization):
         dataset = self.imagenet_dataset if image_normalization == "imagenet" else None
@@ -243,6 +244,8 @@ class DecoderBlock(nn.Module):
 
 
 class VPTTAResUNet34(nn.Module):
+    encoder_path = "res"
+
     def __init__(self, out_channels=2):
         super().__init__()
         # Attribute names match the official state dictionary, including the encoder classifier.
@@ -315,6 +318,8 @@ def validate_source(model, loader, device, image_normalization, targets):
 def train(model, source, args, device, output, *, targets=structure_targets, source_augmentation="legacy",
           validation=None):
     image_normalization = getattr(args, "image_normalization", DEFAULT_IMAGE_NORMALIZATION)
+    architecture = getattr(args, "model", "resunet34")
+    checkpoint_name = getattr(model, "checkpoint_name", "Res_Unet")
     loader = DataLoader(source, batch_size=8, shuffle=True, num_workers=args.workers,
                         collate_fn=SourceAugmentation(targets, mode=source_augmentation,
                                                       image_normalization=image_normalization),
@@ -325,7 +330,7 @@ def train(model, source, args, device, output, *, targets=structure_targets, sou
     history = []
     best_loss = float("inf")
     best_dice = -1.0
-    best_checkpoint = output / "best-Res_Unet.pth"
+    best_checkpoint = output / f"best-{checkpoint_name}.pth"
     last_metrics = {}
     for epoch in range(1, args.epochs + 1):
         model.train()
@@ -346,7 +351,8 @@ def train(model, source, args, device, output, *, targets=structure_targets, sou
         epoch_loss = mean(losses)
         if epoch_loss < best_loss:
             best_loss = epoch_loss
-            save_source_checkpoint(model, output / "pretrain-Res_Unet.pth", image_normalization)
+            save_source_checkpoint(model, output / f"pretrain-{checkpoint_name}.pth", image_normalization,
+                                   architecture=architecture)
         validation_log = ""
         if val_loader is not None:
             val_dice = validate_source(model, val_loader, device, image_normalization, targets)
@@ -355,16 +361,17 @@ def train(model, source, args, device, output, *, targets=structure_targets, sou
             if val_dice > best_dice:
                 best_dice = val_dice
                 temporary = best_checkpoint.with_suffix(".pth.tmp")
-                save_source_checkpoint(model, temporary, image_normalization, epoch=epoch, **last_metrics)
+                save_source_checkpoint(model, temporary, image_normalization, architecture=architecture,
+                                       epoch=epoch, **last_metrics)
                 temporary.replace(best_checkpoint)
         history.append(dict(epoch=epoch, lr=lr, train_loss=epoch_loss, seconds=round(perf_counter() - start, 2),
                             **last_metrics))
         write_csv(output / "source_training.csv", history)
         print(f"epoch {epoch}/{args.epochs} complete, mean loss {epoch_loss:.5f}{validation_log}", flush=True)
-    last_checkpoint = output / "last-Res_Unet.pth"
+    last_checkpoint = output / f"last-{checkpoint_name}.pth"
     if val_loader is not None:
         last_metrics["epoch"] = args.epochs
-    save_source_checkpoint(model, last_checkpoint, image_normalization, **last_metrics)
+    save_source_checkpoint(model, last_checkpoint, image_normalization, architecture=architecture, **last_metrics)
     return best_checkpoint if val_loader is not None else last_checkpoint
 
 
@@ -455,6 +462,9 @@ def evaluate_methods(model, cohorts, official, args, device, output, *, benchmar
                      replicated_grayscale=benchmark.task == "prostate"),
         "grata_continual": dict(seed=args.seed),
     }
+    if "vptta" in args.methods and (getattr(args, "vptta_encoder_only", False) or
+                                    getattr(args, "model", None) == "pranet"):
+        method_options["vptta"] = dict(encoder_path=model.encoder_path, learning_rate=0.01)
 
     def method_state(predict):
         return dict(model_sha256=tensor_digest(predict.model.state_dict().items()), **predict.state_summary())
@@ -516,6 +526,7 @@ def split_training_examples(examples, validation_fraction, seed, *, require_pati
 
 
 def run_source(code, cohorts, args, device, output, *, benchmark=FUNDUS):
+    architecture = getattr(args, "model", "resunet34")
     source = benchmark.domains[code]
     target_names = ([benchmark.domains[target] for target in args.targets] if args.targets else
                     [name for name in cohorts if name != source])
@@ -537,23 +548,32 @@ def run_source(code, cohorts, args, device, output, *, benchmark=FUNDUS):
     weight_digest = sha256(weight_file) if weight_file is not None else None
     local_mode = "local ROI manifest" if benchmark.task == "fundus" else f"local {benchmark.task} data"
     data_description = "official data" if official else local_mode
-    print(f"{device}, {data_description}, source {code} ({source}) n={len(cohorts[source])}, "
+    print(f"{device}, {architecture}, {data_description}, source {code} ({source}) n={len(cohorts[source])}, "
           f"target n={sum(target_counts.values())}, image normalization={image_normalization}", flush=True)
 
-    model = VPTTAResUNet34(len(benchmark.dice_columns))
+    model = (benchmark.model_factory(architecture) if benchmark.model_factory is not None
+             else VPTTAResUNet34(len(benchmark.dice_columns)))
     # The exact, SHA-256-pinned PyTorch ImageNet file uses the older tar format.
     trusted_legacy_backbone = args.backbone_weights is not None and weight_digest == REFERENCE_BACKBONE_SHA256
     initialization = "random"
     checkpoint_metadata = {}
     if weight_file is not None:
-        state = torch.load(weight_file, map_location="cpu", weights_only=not trusted_legacy_backbone)
+        if weight_file.suffix == ".safetensors":
+            from safetensors.torch import load_file
+
+            state = load_file(str(weight_file), device="cpu")
+        else:
+            state = torch.load(weight_file, map_location="cpu", weights_only=not trusted_legacy_backbone)
         if args.checkpoint:
             verify_checkpoint_normalization(state, image_normalization)
-            model.load_state_dict(state, strict=True)
             checkpoint_metadata = getattr(state, "_metadata", {}).get("", {})
+            checkpoint_architecture = checkpoint_metadata.get("architecture", "resunet34")
+            if checkpoint_architecture != architecture:
+                raise ValueError(f"Checkpoint architecture is {checkpoint_architecture!r}, expected {architecture!r}.")
+            model.load_state_dict(state, strict=True)
             initialization = "checkpoint"
         else:
-            model.res.load_state_dict(state, strict=True)
+            model.get_submodule(model.encoder_path).load_state_dict(state)
             initialization = "backbone_weights"
     print(f"initialization={initialization}", flush=True)
     model = model.to(device=device, memory_format=torch.channels_last)
@@ -587,6 +607,7 @@ def run_source(code, cohorts, args, device, output, *, benchmark=FUNDUS):
     target_stream = [(domain, row.sample_id) for domain, rows in targets.items() for row in rows]
     provenance = dict(data_mode="authors_preprocessed" if official else benchmark.local_data_mode,
                       data_path=str(input_data.resolve()),
+                      architecture=architecture,
                       image_normalization=image_normalization,
                       source_code=code, source_domain=source, source_count=len(cohorts[source]),
                       target_counts=target_counts,
@@ -792,7 +813,7 @@ def resolve_device(args):
 
 def add_experiment_arguments(parser, domains, output):
     weights = parser.add_mutually_exclusive_group()
-    weights.add_argument("--checkpoint", type=Path, help="Evaluate an existing VPTTA ResUNet-34 source state dictionary.")
+    weights.add_argument("--checkpoint", type=Path, help="Evaluate an existing source segmentation state dictionary.")
     weights.add_argument("--backbone-weights", type=Path, help="ImageNet state dictionary for source training.")
     weights.add_argument("--random-init", action="store_true", help="Train the entire model from random initialization.")
     parser.add_argument("--output", type=Path, default=output)
@@ -832,6 +853,11 @@ def run_benchmark(parser, benchmark, load_data):
         args.methods = list(METHODS)
     elif "all" in args.methods or len(set(args.methods)) != len(args.methods):
         parser.error("Use --methods all by itself or list distinct method names.")
+    architecture = getattr(args, "model", "resunet34")
+    if architecture == "segformer_b0" and "vptta" in args.methods:
+        parser.error("The polyp VPTTA protocol requires an encoder with BatchNorm2d. Select explicit methods for SegFormer-B0.")
+    if args.append_methods and architecture != "resunet34":
+        parser.error("Historical append mode expects ResUNet-34 checkpoints.")
     if args.sources == ["all"]:
         args.sources = list(benchmark.domains)
     elif "all" in args.sources or len(set(args.sources)) != len(args.sources):
